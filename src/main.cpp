@@ -1,7 +1,10 @@
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
+#include <sstream>
+#include <stdexcept>
 #include <stdio.h>
+#include <iostream>
 #include <GLFW/glfw3.h> // Will drag system OpenGL headers
 #include <string>
 #include <vector>
@@ -62,6 +65,8 @@ int main(int, char**)
     ImVec4 clear_color = ImVec4(0.149f, 0.271f, 0.502f, 1.00f);
     static char input_buffer[4096];
     static std::vector<std::string> logs;
+    static std::string logs_str;
+    static char logs_buffer[4096];
 
     while (!glfwWindowShouldClose(window))
     {
@@ -98,17 +103,28 @@ int main(int, char**)
 
             if (ImGui::Button("Lexical Analysis")) {
                 logs.clear();
+                logs_str.clear();
                 LexicalAnalysis(input_buffer, &logs);
+                for (auto log : logs) {
+                    logs_str += (log + "\n");
+                }
             }
             
             ImGui::Text("Logs");
-            for (auto log : logs) {
-                ImGui::Text(log.c_str());
-            }
+            ImGui::InputTextMultiline(
+                "##Logs",
+                // TODO: FIX CRASHING ON INPUT CLICK
+                (char *) logs_str.data(),
+                logs_str.size(),
+                ImVec2(0,0),
+                ImGuiInputTextFlags_WordWrap | ImGuiInputTextFlags_ReadOnly
+            );
 
             if (ImGui::Button("Clear logs")) {
                 logs.clear();
+                logs_str.clear();
             }
+
             ImGui::PopFont();
             ImGui::End();
         }
@@ -137,6 +153,62 @@ int main(int, char**)
     return 0;
 }
 
+std::vector<std::string> splitString(const std::string& str, char delimeter)
+{
+    std::vector<std::string> tokens;
+
+    std::stringstream ss(str);
+    std::string token;
+
+    while (std::getline(ss, token, delimeter))
+    {
+        tokens.push_back(token);
+    }
+    
+    return tokens;
+}
+
+static bool stringIsInteger(std::string str)
+{
+    try {
+        int isInt = std::stoi(str);
+        return true;
+    } catch (std::invalid_argument i_a) {
+        return false;
+    }
+}
+
 void LexicalAnalysis(const char *code, std::vector<std::string>* logs_buf)
 {
+    logs_buf->push_back("---");
+    logs_buf->push_back("Starting lexical analysis");
+
+    std::vector<std::string> lines = splitString(code, '\n');
+
+    unsigned int lineIndex = 1;
+
+    for (auto line : lines)
+    {
+        std::vector<std::string> words = splitString(line, ' ');
+        std::string lineIndicator = std::string("Line ") + std::to_string(lineIndex) + ": ";
+
+        unsigned int wordIndex = 1;
+        for (auto word : words)
+        {
+            logs_buf->push_back(std::string("Word ") + std::to_string(wordIndex));
+
+            if (stringIsInteger(word)) {
+                logs_buf->push_back(
+                    lineIndicator
+                    + std::string("(INT, ")
+                    + word
+                    + std::string(")")
+                );
+            }
+            wordIndex++;
+        }
+
+        lineIndex++;
+    }
+    logs_buf->push_back("---");
 }
