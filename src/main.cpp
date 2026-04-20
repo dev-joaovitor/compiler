@@ -1,35 +1,264 @@
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
-#include <cmath>
 #include <regex>
-#include <sstream>
-#include <stdexcept>
 #include <stdio.h>
-#include <GLFW/glfw3.h> // Will drag system OpenGL headers
+#include <GLFW/glfw3.h>
 #include <string>
+#include <string_view>
+#include <algorithm>
 #include <vector>
 
-static std::vector<std::string> reserved_operators{
-    "+", "-", "*", "/", ">", "<", "=", "==",
-    ">=", "<=", "!=", "||", "&&", "+=", "-=",
-    "/=", "*=", "++", "--", "%", "!"
+struct LanguageDefinition
+{
+    static inline const std::vector<std::string> operators{
+        "==", ">=", "<=", "!=", "||", "&&", "+=", "-=", "/=", "*=", "++", "--",
+        "+", "-", "*", "/", ">", "<", "=", "%", "!"
+    };
+
+    static inline const std::vector<std::string> delimiters{
+        "//", "/*", "(", ")", "[", "]", "{", "}", ",", ";", ".", "\"", "'", ":"
+    };
+
+    static inline const std::vector<std::string> reserved_words{
+        "int", "double", "boolean", "string", "void", "if", "else", "for", 
+        "while", "switch", "case", "public", "private", "var", "class", 
+        "main", "herdar", "assinar", "agilizador", "break", "continue", 
+        "new", "return", "import", "error", "igor" // igor -> thread
+    };
+
+    static inline const std::regex identifier_pattern{"[a-zA-Z_][a-zA-Z0-9_]*"};
 };
 
-static std::vector<std::string> reserved_delimiters{
-    "(", ")", "[", "]", "{", "}", ",", ";", ".",
-    "\"", "'", ":", "//", "/*"
-};
+class LexicalScanner
+{
+public:
+    LexicalScanner(
+        std::string_view source,
+        std::vector<std::string>* logs
+    ) : code(source),
+        logs_buf(logs) {}
 
-static std::vector<std::string> reserved_words{
-    "int", "double", "boolean", "string", "void",
-    "if", "else", "for", "while", "switch", "case",
-    "public", "private", "var", "class", "main",
-    "herdar", "assinar", "agilizador", "break", "continue",
-    "new", "return", "import", "error", "igor" // igor -> thread
-};
+    void scan()
+    {
+        logHeader();
 
-static const std::regex identifier_pattern{"[a-zA-Z0-9_]+"};
+        while (hasMoreCharacters())
+        {
+            if (trySkipWhitespaceAndNewlines()) continue;
+            if (tryConsumeComments()) continue;
+            if (tryConsumeStringLiteral()) continue;
+            if (tryConsumeOperatorOrDelimiter()) continue;
+            if (tryConsumeWord()) continue;
+            if (tryConsumeNumber()) continue;
+
+            consumeInvalidCharacter();
+        }
+
+        logFooter();
+    }
+
+private:
+    std::string_view code;
+    std::vector<std::string>* logs_buf;
+    size_t cursor = 0;
+    unsigned int line = 1;
+    unsigned int wordCount = 1;
+
+    bool hasMoreCharacters() const
+    {
+        return cursor < code.length();
+    }
+
+    std::string_view remainingCode() const
+    {
+        return code.substr(cursor);
+    }
+
+    bool trySkipWhitespaceAndNewlines()
+    {
+        if (!std::isspace(code[cursor])) return false;
+
+        if (code[cursor] == '\n') {
+            line++;
+            wordCount = 1;
+        }
+
+        cursor++;
+        return true;
+    }
+
+    bool tryConsumeComments()
+    {
+        auto view = remainingCode();
+
+        if (view.starts_with("//")) {
+            consumeSingleLineComment();
+            return true;
+        }
+
+        if (view.starts_with("/*")) {
+            consumeMultiLineComment();
+            return true;
+        }
+
+        return false;
+    }
+
+    void consumeSingleLineComment()
+    {
+        size_t end = code.find('\n', cursor);
+        logAction("COMMENT", "Skipping rest of the line");
+        cursor = (end == std::string_view::npos) ? code.length() : end;
+    }
+
+    void consumeMultiLineComment()
+    {
+        size_t end = code.find("*/", cursor + 2);
+
+        if (end == std::string_view::npos) {
+            logAction("ERROR", "Unclosed comment");
+            cursor = code.length();
+            return;
+        }
+
+        logAction("MULTILINE COMMENT", "Skipping until closed");
+        updateLineCount(cursor, end + 2);
+        cursor = end + 2;
+    }
+
+    bool tryConsumeStringLiteral()
+    {
+        char quote = code[cursor];
+        if (quote != '"' && quote != '\'') return false;
+
+        size_t start = cursor++;
+
+        while (hasMoreCharacters() && code[cursor] != quote) {
+            if (code[cursor] == '\n') line++;
+            cursor++;
+        }
+
+        if (hasMoreCharacters()) cursor++;
+
+        logToken("STRING_LITERAL", std::string(code.substr(start, cursor - start)));
+        return true;
+    }
+
+    bool tryConsumeOperatorOrDelimiter()
+    {
+        std::string match = findLongestMatch(LanguageDefinition::operators);
+
+        if (!match.empty()) {
+            logToken("OPERATOR", match);
+            cursor += match.length();
+            return true;
+        }
+
+        match = findLongestMatch(LanguageDefinition::delimiters);
+
+        if (!match.empty()) {
+            logToken("DELIMITER", match);
+            cursor += match.length();
+            return true;
+        }
+
+        return false;
+    }
+
+    bool tryConsumeWord()
+    {
+        if (!std::isalpha(code[cursor]) && code[cursor] != '_') return false;
+
+        size_t start = cursor;
+        while (hasMoreCharacters() && (std::isalnum(code[cursor]) || code[cursor] == '_')) {
+            cursor++;
+        }
+
+        std::string word(code.substr(start, cursor - start));
+
+        if (isReserved(word)) {
+            logToken("RESERVED", word);
+        } else {
+            logToken("IDENTIFIER", word);
+        }
+
+        return true;
+    }
+
+    bool tryConsumeNumber()
+    {
+        if (!std::isdigit(code[cursor])) return false;
+
+        size_t start = cursor;
+        bool isReal = false;
+
+        while (hasMoreCharacters() && (std::isdigit(code[cursor]) || code[cursor] == '.')) {
+            if (code[cursor] == '.') {
+                if (isReal) break;
+                isReal = true;
+            }
+            cursor++;
+        }
+
+        logToken(isReal ? "REAL" : "INT", std::string(code.substr(start, cursor - start)));
+        return true;
+    }
+
+    void consumeInvalidCharacter()
+    {
+        logToken("INVALID", std::string(1, code[cursor++]));
+    }
+
+    std::string findLongestMatch(const std::vector<std::string>& collection)
+    {
+        std::string longest = "";
+        auto view = remainingCode();
+
+        for (const auto& item : collection) {
+            if (view.starts_with(item) && item.length() > longest.length()) {
+                longest = item;
+            }
+        }
+
+        return longest;
+    }
+
+    bool isReserved(const std::string& word) const
+    {
+        auto& res = LanguageDefinition::reserved_words;
+
+        return std::find(res.begin(), res.end(), word) != res.end();
+    }
+
+    void updateLineCount(size_t start, size_t end)
+    {
+        for (size_t i = start; i < end; ++i) {
+            if (code[i] == '\n') line++;
+        }
+    }
+
+    void logToken(const std::string& type, const std::string& value)
+    {
+        logs_buf->push_back("L" + std::to_string(line) + "W" + std::to_string(wordCount++) + ": (" + type + ", " + value + ")");
+    }
+
+    void logAction(const std::string& type, const std::string& message)
+    {
+        logs_buf->push_back("L" + std::to_string(line) + ": " + type + " " + message);
+    }
+
+    void logHeader()
+    {
+        logs_buf->push_back("---");
+        logs_buf->push_back("Starting lexical analysis");
+    }
+
+    void logFooter()
+    {
+        logs_buf->push_back("---");
+    }
+};
 
 static void glfw_error_callback(int error, const char* description)
 {
@@ -125,7 +354,10 @@ int main(int, char**)
             if (ImGui::Button("Lexical Analysis")) {
                 logs.clear();
                 logs_str.clear();
-                LexicalAnalysis(input_buffer, &logs);
+
+                LexicalScanner scanner(input_buffer, &logs);
+                scanner.scan();
+
                 for (auto log : logs) {
                     logs_str += (log + "\n");
                 }
@@ -162,7 +394,6 @@ int main(int, char**)
         glfwSwapBuffers(window);
     }
 
-
     // Cleanup
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
@@ -174,161 +405,9 @@ int main(int, char**)
     return 0;
 }
 
-std::vector<std::string> splitString(const std::string& str, char delimeter)
-{
-    std::vector<std::string> tokens;
-
-    std::stringstream ss(str);
-    std::string token;
-
-    while (std::getline(ss, token, delimeter))
-    {
-        tokens.push_back(token);
-    }
-    
-    return tokens;
-}
-
-static bool stringIsInteger(const std::string& str)
-{
-    try {
-        double stringAsDouble = std::stod(str);
-        return std::floor(stringAsDouble) == stringAsDouble;
-    } catch (std::invalid_argument i_a) {
-        return false;
-    }
-}
-
-static bool stringIsRealNumber(const std::string& str)
-{
-    try {
-        double stringAsDouble = std::stod(str);
-        return true;
-    } catch (std::invalid_argument i_a) {
-        return false;
-    }
-}
-
 void LexicalAnalysis(const char *code, std::vector<std::string>* logs_buf)
 {
-    logs_buf->push_back("---");
-    logs_buf->push_back("Starting lexical analysis");
-
-    std::vector<std::string> lines = splitString(code, '\n');
-
-    unsigned int lineIndex = 1;
-    bool should_skip_word = false;
-    bool should_skip_line = false;
-
-    for (auto line : lines)
-    {
-        should_skip_line = false;
-
-        std::vector<std::string> words = splitString(line, ' ');
-        std::string lineIndicator = std::string("L") + std::to_string(lineIndex);
-
-        unsigned int wordIndex = 1;
-        for (std::string word : words)
-        {
-            should_skip_word = false;
-
-            std::string wordIndicator = std::string("W") + std::to_string(wordIndex);
-            std::string currentLog{lineIndicator + wordIndicator + ":"};
-
-            if (stringIsInteger(word)) {
-                logs_buf->push_back(
-                    currentLog
-                    + std::string("(INT, ")
-                    + word
-                    + std::string(")")
-                );
-                continue;
-            } else if (stringIsRealNumber(word)) {
-                logs_buf->push_back(
-                    currentLog
-                    + std::string("(REAL, ")
-                    + word
-                    + std::string(")")
-                );
-                continue;
-            }
-
-            for (auto op : reserved_operators) {
-                if (word == op) {
-                    logs_buf->push_back(
-                        currentLog
-                        + std::string("(OPERATOR, ")
-                        + word
-                        + std::string(")")
-                    );
-                    should_skip_word = true;
-                    break;
-                }
-            }
-
-            if (should_skip_word) continue;
-
-            for (auto delimiter : reserved_delimiters) {
-                if (word == delimiter) {
-                    logs_buf->push_back(
-                        currentLog
-                        + std::string("(DELIMITER, ")
-                        + word
-                        + std::string(")")
-                    );
-                    should_skip_word = true;
-
-                    if (delimiter == "//") {
-                        should_skip_line = true;
-                        logs_buf->push_back(
-                            currentLog
-                            + std::string("FOUND SINGLE COMMENT, SKIPPING REST OF THE LINE")
-                        );
-                    }
-                    break;
-                }
-            }
-
-            if (should_skip_line) break;
-            if (should_skip_word) continue;
-
-            for (auto reserved : reserved_words) {
-                if (word == reserved) {
-                    logs_buf->push_back(
-                        currentLog
-                        + std::string("(RESERVED, ")
-                        + word
-                        + std::string(")")
-                    );
-                    should_skip_word = true;
-                    break;
-                }
-            }
-
-            if (should_skip_word) continue;
-
-            if (std::regex_match(word, identifier_pattern)) {
-                logs_buf->push_back(
-                    currentLog
-                    + std::string("(IDENTIFIER, ")
-                    + word
-                    + std::string(")")
-                );
-                continue;
-            }
-
-            logs_buf->push_back(
-                currentLog
-                + std::string("(INVALID ENTRY, ")
-                + word
-                + std::string(")")
-            );
-
-            wordIndex++;
-        }
-        lineIndex++;
-        logs_buf->push_back("");
-    }
-    logs_buf->push_back("---");
+    LexicalScanner scanner(code, logs_buf);
+    scanner.scan();
 }
 
