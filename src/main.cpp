@@ -30,6 +30,19 @@ struct LanguageDefinition
     static inline const std::regex identifier_pattern{"[a-zA-Z_][a-zA-Z0-9_]*"};
 };
 
+enum class TokenType
+{
+    Reserved, Identifier, Operator, Delimiter, Int, Real, StringLiteral, Invalid
+};
+
+struct Token
+{
+    TokenType type;
+    std::string value;
+    unsigned int line;
+    unsigned int col; // word index on the line, matches the lexer's W-count
+};
+
 class LexicalScanner
 {
 public:
@@ -58,9 +71,15 @@ public:
         logFooter();
     }
 
+    const std::vector<Token>& getTokens() const
+    {
+        return tokens;
+    }
+
 private:
     std::string_view code;
     std::vector<std::string>* logs_buf;
+    std::vector<Token> tokens;
     size_t cursor = 0;
     unsigned int line = 1;
     unsigned int wordCount = 1;
@@ -141,7 +160,7 @@ private:
 
         if (hasMoreCharacters()) cursor++;
 
-        logToken("STRING_LITERAL", std::string(code.substr(start, cursor - start)));
+        logToken(TokenType::StringLiteral, std::string(code.substr(start, cursor - start)));
         return true;
     }
 
@@ -150,7 +169,7 @@ private:
         std::string match = findLongestMatch(LanguageDefinition::operators);
 
         if (!match.empty()) {
-            logToken("OPERATOR", match);
+            logToken(TokenType::Operator, match);
             cursor += match.length();
             return true;
         }
@@ -158,7 +177,7 @@ private:
         match = findLongestMatch(LanguageDefinition::delimiters);
 
         if (!match.empty()) {
-            logToken("DELIMITER", match);
+            logToken(TokenType::Delimiter, match);
             cursor += match.length();
             return true;
         }
@@ -178,9 +197,9 @@ private:
         std::string word(code.substr(start, cursor - start));
 
         if (isReserved(word)) {
-            logToken("RESERVED", word);
+            logToken(TokenType::Reserved, word);
         } else {
-            logToken("IDENTIFIER", word);
+            logToken(TokenType::Identifier, word);
         }
 
         return true;
@@ -201,13 +220,13 @@ private:
             cursor++;
         }
 
-        logToken(isReal ? "REAL" : "INT", std::string(code.substr(start, cursor - start)));
+        logToken(isReal ? TokenType::Real : TokenType::Int, std::string(code.substr(start, cursor - start)));
         return true;
     }
 
     void consumeInvalidCharacter()
     {
-        logToken("INVALID", std::string(1, code[cursor++]));
+        logToken(TokenType::Invalid, std::string(1, code[cursor++]));
     }
 
     std::string findLongestMatch(const std::vector<std::string>& collection)
@@ -238,9 +257,25 @@ private:
         }
     }
 
-    void logToken(const std::string& type, const std::string& value)
+    void logToken(TokenType type, const std::string& value)
     {
-        logs_buf->push_back("L" + std::to_string(line) + "W" + std::to_string(wordCount++) + ": (" + type + ", " + value + ")");
+        tokens.push_back({type, value, line, wordCount});
+        logs_buf->push_back("L" + std::to_string(line) + "W" + std::to_string(wordCount++) + ": (" + typeName(type) + ", " + value + ")");
+    }
+
+    static std::string typeName(TokenType type)
+    {
+        switch (type) {
+            case TokenType::Reserved:      return "RESERVED";
+            case TokenType::Identifier:    return "IDENTIFIER";
+            case TokenType::Operator:      return "OPERATOR";
+            case TokenType::Delimiter:     return "DELIMITER";
+            case TokenType::Int:           return "INT";
+            case TokenType::Real:          return "REAL";
+            case TokenType::StringLiteral: return "STRING_LITERAL";
+            case TokenType::Invalid:       return "INVALID";
+        }
+        return "INVALID";
     }
 
     void logAction(const std::string& type, const std::string& message)
@@ -252,6 +287,482 @@ private:
     {
         logs_buf->push_back("---");
         logs_buf->push_back("Starting lexical analysis");
+    }
+
+    void logFooter()
+    {
+        logs_buf->push_back("---");
+    }
+};
+
+class SyntacticAnalyzer
+{
+public:
+    SyntacticAnalyzer(
+        const std::vector<Token>& tokens,
+        std::vector<std::string>* logs
+    ) : toks(tokens),
+        logs_buf(logs) {}
+
+    void analyze()
+    {
+        logHeader();
+
+        try {
+            checkDelimiterBalance();
+            parseProgram();
+            logs_buf->push_back("Syntax OK");
+        } catch (const ParseError&) {
+            logs_buf->push_back("L" + std::to_string(errorLine) + ": SYNTAX ERROR " + errorMsg);
+            logs_buf->push_back("Parse aborted");
+        }
+
+        logFooter();
+    }
+
+private:
+    struct ParseError {};
+
+    const std::vector<Token>& toks;
+    std::vector<std::string>* logs_buf;
+    size_t pos = 0;
+    unsigned int errorLine = 1;
+    std::string errorMsg;
+    Token eofTok{TokenType::Invalid, "", 0, 0};
+
+    // --- Cursor helpers ---
+
+    bool atEnd() const
+    {
+        return pos >= toks.size();
+    }
+
+    const Token& peek() const
+    {
+        return atEnd() ? eofTok : toks[pos];
+    }
+
+    const Token& advance()
+    {
+        if (!atEnd()) pos++;
+        return toks[pos - 1];
+    }
+
+    bool checkType(TokenType type) const
+    {
+        return !atEnd() && peek().type == type;
+    }
+
+    bool checkVal(const std::string& value) const
+    {
+        return !atEnd() && peek().value == value;
+    }
+
+    bool matchVal(const std::string& value)
+    {
+        if (!checkVal(value)) return false;
+        advance();
+        return true;
+    }
+
+    bool matchAny(std::initializer_list<std::string> values)
+    {
+        for (const auto& value : values) {
+            if (checkVal(value)) {
+                advance();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void expectVal(const std::string& value, const std::string& message)
+    {
+        if (checkVal(value)) {
+            advance();
+            return;
+        }
+        error(message);
+    }
+
+    void expectType(TokenType type, const std::string& message)
+    {
+        if (checkType(type)) {
+            advance();
+            return;
+        }
+        error(message);
+    }
+
+    [[noreturn]] void errorAt(unsigned int atLine, const std::string& message)
+    {
+        errorLine = atLine;
+        errorMsg = message;
+        throw ParseError{};
+    }
+
+    [[noreturn]] void error(const std::string& message)
+    {
+        if (atEnd()) {
+            errorAt(lastLine(), message + ", got end of input");
+        }
+        errorAt(peek().line, message + ", got '" + peek().value + "'");
+    }
+
+    unsigned int lastLine() const
+    {
+        return toks.empty() ? 1 : toks.back().line;
+    }
+
+    bool isType(const std::string& word) const
+    {
+        return word == "int" || word == "double" || word == "boolean"
+            || word == "string" || word == "void";
+    }
+
+    bool isModifier(const std::string& word) const
+    {
+        return word == "public" || word == "private";
+    }
+
+    bool startsDeclaration() const
+    {
+        if (atEnd()) return false;
+        const std::string& v = peek().value;
+        return isModifier(v) || isType(v) || v == "var";
+    }
+
+    // --- Delimiter balancer {[()]} ---
+
+    void checkDelimiterBalance()
+    {
+        std::vector<Token> stack;
+
+        for (const auto& tok : toks) {
+            if (tok.type != TokenType::Delimiter) continue;
+
+            if (tok.value == "(" || tok.value == "[" || tok.value == "{") {
+                stack.push_back(tok);
+            } else if (tok.value == ")" || tok.value == "]" || tok.value == "}") {
+                if (stack.empty()) {
+                    errorAt(tok.line, "unmatched closing '" + tok.value + "'");
+                }
+                const std::string& open = stack.back().value;
+                if ((tok.value == ")" && open != "(")
+                    || (tok.value == "]" && open != "[")
+                    || (tok.value == "}" && open != "{")) {
+                    errorAt(tok.line, "mismatched '" + open + "' closed by '" + tok.value + "'");
+                }
+                stack.pop_back();
+            }
+        }
+
+        if (!stack.empty()) {
+            errorAt(stack.back().line, "unclosed '" + stack.back().value + "'");
+        }
+    }
+
+    // --- Grammar ---
+
+    void parseProgram()
+    {
+        while (!atEnd()) {
+            parseTopLevel();
+        }
+    }
+
+    void parseTopLevel()
+    {
+        if (checkVal("class")) {
+            parseClass();
+            return;
+        }
+        if (startsDeclaration()) {
+            parseDeclaration();
+            return;
+        }
+        parseStatement();
+    }
+
+    void parseClass()
+    {
+        expectVal("class", "expected 'class'");
+        expectType(TokenType::Identifier, "expected class name");
+        if (matchVal("herdar")) {
+            expectType(TokenType::Identifier, "expected base class name after 'herdar'");
+        }
+        expectVal("{", "expected '{' to open class body");
+        while (!checkVal("}") && !atEnd()) {
+            parseMember();
+        }
+        expectVal("}", "expected '}' to close class body");
+    }
+
+    void parseMember()
+    {
+        parseDeclaration();
+    }
+
+    // [ modifier ] ( "var" identifier | type identifier ( method | varTail ) )
+    void parseDeclaration()
+    {
+        matchAny({"public", "private"});
+
+        if (matchVal("var")) {
+            expectType(TokenType::Identifier, "expected identifier after 'var'");
+            if (matchVal("=")) parseExpression();
+            expectVal(";", "expected ';' after declaration");
+            return;
+        }
+
+        if (!isType(peek().value)) {
+            error("expected a type to begin a declaration");
+        }
+        advance(); // type
+        expectType(TokenType::Identifier, "expected name after type");
+
+        if (checkVal("(")) {
+            parseMethodRest();
+            return;
+        }
+
+        if (matchVal("=")) parseExpression();
+        expectVal(";", "expected ';' after declaration");
+    }
+
+    void parseMethodRest()
+    {
+        expectVal("(", "expected '(' after method name");
+        if (!checkVal(")")) {
+            parseParam();
+            while (matchVal(",")) {
+                parseParam();
+            }
+        }
+        expectVal(")", "expected ')' after parameters");
+        parseBlock();
+    }
+
+    void parseParam()
+    {
+        if (!isType(peek().value)) {
+            error("expected parameter type");
+        }
+        advance(); // type
+        expectType(TokenType::Identifier, "expected parameter name");
+    }
+
+    void parseBlock()
+    {
+        expectVal("{", "expected '{' to open block");
+        while (!checkVal("}") && !atEnd()) {
+            parseStatement();
+        }
+        expectVal("}", "expected '}' to close block");
+    }
+
+    void parseStatement()
+    {
+        if (checkVal("if")) { parseIf(); return; }
+        if (checkVal("for")) { parseFor(); return; }
+        if (checkVal("while")) { parseWhile(); return; }
+        if (checkVal("switch")) { parseSwitch(); return; }
+        if (checkVal("return")) { parseReturn(); return; }
+        if (checkVal("break")) { advance(); expectVal(";", "expected ';' after 'break'"); return; }
+        if (checkVal("continue")) { advance(); expectVal(";", "expected ';' after 'continue'"); return; }
+        if (checkVal("{")) { parseBlock(); return; }
+        if (startsDeclaration()) { parseDeclaration(); return; }
+
+        parseExpression();
+        expectVal(";", "expected ';' after expression");
+    }
+
+    void parseIf()
+    {
+        expectVal("if", "expected 'if'");
+        expectVal("(", "expected '(' after 'if'");
+        parseExpression();
+        expectVal(")", "expected ')' after condition");
+        parseStatement();
+        if (matchVal("else")) {
+            parseStatement();
+        }
+    }
+
+    void parseWhile()
+    {
+        expectVal("while", "expected 'while'");
+        expectVal("(", "expected '(' after 'while'");
+        parseExpression();
+        expectVal(")", "expected ')' after condition");
+        parseStatement();
+    }
+
+    void parseFor()
+    {
+        expectVal("for", "expected 'for'");
+        expectVal("(", "expected '(' after 'for'");
+
+        // initializer
+        if (matchVal(";")) {
+            // empty
+        } else if (startsDeclaration()) {
+            parseDeclaration(); // consumes its own ';'
+        } else {
+            parseExpression();
+            expectVal(";", "expected ';' after for-initializer");
+        }
+
+        // condition
+        if (!checkVal(";")) parseExpression();
+        expectVal(";", "expected ';' after for-condition");
+
+        // update
+        if (!checkVal(")")) parseExpression();
+        expectVal(")", "expected ')' after for-update");
+
+        parseStatement();
+    }
+
+    void parseSwitch()
+    {
+        expectVal("switch", "expected 'switch'");
+        expectVal("(", "expected '(' after 'switch'");
+        parseExpression();
+        expectVal(")", "expected ')' after switch expression");
+        expectVal("{", "expected '{' to open switch body");
+        while (!checkVal("}") && !atEnd()) {
+            expectVal("case", "expected 'case' or '}'");
+            parseExpression();
+            expectVal(":", "expected ':' after case label");
+            while (!checkVal("case") && !checkVal("}") && !atEnd()) {
+                parseStatement();
+            }
+        }
+        expectVal("}", "expected '}' to close switch body");
+    }
+
+    void parseReturn()
+    {
+        expectVal("return", "expected 'return'");
+        if (!checkVal(";")) parseExpression();
+        expectVal(";", "expected ';' after 'return'");
+    }
+
+    // --- Expressions (precedence low -> high) ---
+
+    void parseExpression()
+    {
+        parseAssignment();
+    }
+
+    void parseAssignment()
+    {
+        parseLogicOr();
+        if (matchAny({"=", "+=", "-=", "*=", "/="})) {
+            parseAssignment();
+        }
+    }
+
+    void parseLogicOr()
+    {
+        parseLogicAnd();
+        while (matchVal("||")) parseLogicAnd();
+    }
+
+    void parseLogicAnd()
+    {
+        parseEquality();
+        while (matchVal("&&")) parseEquality();
+    }
+
+    void parseEquality()
+    {
+        parseComparison();
+        while (matchAny({"==", "!="})) parseComparison();
+    }
+
+    void parseComparison()
+    {
+        parseTerm();
+        while (matchAny({"<", ">", "<=", ">="})) parseTerm();
+    }
+
+    void parseTerm()
+    {
+        parseFactor();
+        while (matchAny({"+", "-"})) parseFactor();
+    }
+
+    void parseFactor()
+    {
+        parseUnary();
+        while (matchAny({"*", "/", "%"})) parseUnary();
+    }
+
+    void parseUnary()
+    {
+        if (matchAny({"!", "-", "++", "--"})) {
+            parseUnary();
+            return;
+        }
+        parsePostfix();
+    }
+
+    void parsePostfix()
+    {
+        parsePrimary();
+        while (true) {
+            if (matchAny({"++", "--"})) continue;
+            if (matchVal("(")) {
+                if (!checkVal(")")) {
+                    parseExpression();
+                    while (matchVal(",")) parseExpression();
+                }
+                expectVal(")", "expected ')' after arguments");
+                continue;
+            }
+            if (matchVal(".")) {
+                expectType(TokenType::Identifier, "expected member name after '.'");
+                continue;
+            }
+            break;
+        }
+    }
+
+    void parsePrimary()
+    {
+        if (checkType(TokenType::Int) || checkType(TokenType::Real)
+            || checkType(TokenType::StringLiteral)) {
+            advance();
+            return;
+        }
+        if (matchVal("new")) {
+            expectType(TokenType::Identifier, "expected type name after 'new'");
+            expectVal("(", "expected '(' after 'new' type");
+            if (!checkVal(")")) {
+                parseExpression();
+                while (matchVal(",")) parseExpression();
+            }
+            expectVal(")", "expected ')' after arguments");
+            return;
+        }
+        if (checkType(TokenType::Identifier)) {
+            advance();
+            return;
+        }
+        if (matchVal("(")) {
+            parseExpression();
+            expectVal(")", "expected ')' after expression");
+            return;
+        }
+        error("expected an expression");
+    }
+
+    void logHeader()
+    {
+        logs_buf->push_back("---");
+        logs_buf->push_back("Starting syntactic analysis");
     }
 
     void logFooter()
@@ -362,7 +873,26 @@ int main(int, char**)
                     logs_str += (log + "\n");
                 }
             }
-            
+
+            ImGui::SameLine();
+
+            if (ImGui::Button("Syntactic Analysis")) {
+                logs.clear();
+                logs_str.clear();
+
+                LexicalScanner scanner(input_buffer, &logs);
+                scanner.scan();
+
+                logs.clear(); // drop lexer output, show only parser results
+
+                SyntacticAnalyzer parser(scanner.getTokens(), &logs);
+                parser.analyze();
+
+                for (auto log : logs) {
+                    logs_str += (log + "\n");
+                }
+            }
+
             ImGui::Text("Logs");
             ImGui::InputTextMultiline(
                 "##Logs",
@@ -409,5 +939,15 @@ void LexicalAnalysis(const char *code, std::vector<std::string>* logs_buf)
 {
     LexicalScanner scanner(code, logs_buf);
     scanner.scan();
+}
+
+void SyntacticAnalysis(const char *code, std::vector<std::string>* logs_buf)
+{
+    LexicalScanner scanner(code, logs_buf);
+    scanner.scan();
+    logs_buf->clear();
+
+    SyntacticAnalyzer parser(scanner.getTokens(), logs_buf);
+    parser.analyze();
 }
 
